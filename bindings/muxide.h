@@ -33,6 +33,12 @@ MuxideMuxer* muxide_new(int32_t video_codec, uint32_t width, uint32_t height, do
 int32_t muxide_add_audio(MuxideMuxer* handle, int32_t audio_codec, uint32_t sample_rate, uint16_t channels);
 MuxideMuxer* muxide_new_with_audio(int32_t video_codec, uint32_t width, uint32_t height, double fps,
                                    int32_t audio_codec, uint32_t sample_rate, uint16_t channels);
+/* Streaming file-backed constructors: opens `path` with File::create and muxes
+ * with build_streaming() (ftyp, mdat with patched largesize, moov at end).
+ * Reuses the write/finish/free functions; muxide_output_length and
+ * muxide_output_copy return 0 for file-backed handles. Returns NULL on error. */
+MuxideMuxer* muxide_new_file(const char* path, int32_t video_codec, uint32_t width, uint32_t height, double fps);
+MuxideMuxer* muxide_new_file_audio_only(const char* path, int32_t audio_codec, uint32_t sample_rate, uint16_t channels);
 void muxide_free(MuxideMuxer* handle);
 
 /* --- Writing frames --- */

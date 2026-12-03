@@ -20,8 +20,10 @@ use std::os::raw::c_char;
 use std::ptr;
 use std::slice;
 
-use crate::api::{AacProfile, AudioCodec, MuxerBuilder, VideoCodec};
+use crate::api::{AacProfile, AudioCodec, Muxer, MuxerBuilder, MuxerError, MuxerStats, VideoCodec};
 use crate::fragmented::{FragmentConfig, FragmentedMuxer};
+use std::fs::File;
+use std::io::{BufWriter, Write};
 
 const ERR_OK: i32 = 0;
 const ERR_NULL_PTR: i32 = -1;
@@ -38,9 +40,92 @@ fn set_error(msg: String) {
 }
 
 pub struct MuxideMuxer {
-    inner: Option<crate::api::Muxer<Vec<u8>>>,
+    inner: Option<Sink>,
     output: Vec<u8>,
     finished: bool,
+    /// True for streaming file-backed handles (`muxide_new_file*`);
+    /// survives `finish`, which consumes `inner`.
+    file_backed: bool,
+}
+
+/// Progressive-muxer backing store: in-memory bytes, or a file written
+/// in streaming mode (`build_streaming`).
+enum Sink {
+    Memory(Muxer<Vec<u8>>),
+    File(Muxer<BufWriter<File>>),
+}
+
+impl Sink {
+    fn write_video(
+        &mut self,
+        pts: f64,
+        data: &[u8],
+        is_keyframe: bool,
+    ) -> Result<(), MuxerError> {
+        match self {
+            Sink::Memory(m) => m.write_video(pts, data, is_keyframe),
+            Sink::File(m) => m.write_video(pts, data, is_keyframe),
+        }
+    }
+
+    fn write_video_with_dts(
+        &mut self,
+        pts: f64,
+        dts: f64,
+        data: &[u8],
+        is_keyframe: bool,
+    ) -> Result<(), MuxerError> {
+        match self {
+            Sink::Memory(m) => m.write_video_with_dts(pts, dts, data, is_keyframe),
+            Sink::File(m) => m.write_video_with_dts(pts, dts, data, is_keyframe),
+        }
+    }
+
+    fn write_audio(&mut self, pts: f64, data: &[u8]) -> Result<(), MuxerError> {
+        match self {
+            Sink::Memory(m) => m.write_audio(pts, data),
+            Sink::File(m) => m.write_audio(pts, data),
+        }
+    }
+
+    fn finish_in_place_with_stats(&mut self) -> Result<MuxerStats, MuxerError> {
+        match self {
+            Sink::Memory(m) => m.finish_in_place_with_stats(),
+            Sink::File(m) => m.finish_in_place_with_stats(),
+        }
+    }
+}
+
+fn decode_video_codec(video_codec: i32) -> Option<VideoCodec> {
+    match video_codec {
+        0 => Some(VideoCodec::H264),
+        1 => Some(VideoCodec::H265),
+        2 => Some(VideoCodec::Av1),
+        3 => Some(VideoCodec::Vp9),
+        _ => None,
+    }
+}
+
+fn decode_audio_codec(audio_codec: i32) -> Option<AudioCodec> {
+    match audio_codec {
+        0 => Some(AudioCodec::Aac(AacProfile::Lc)),
+        1 => Some(AudioCodec::Aac(AacProfile::Main)),
+        2 => Some(AudioCodec::Aac(AacProfile::He)),
+        3 => Some(AudioCodec::Aac(AacProfile::Hev2)),
+        4 => Some(AudioCodec::Opus),
+        _ => None,
+    }
+}
+
+fn decode_path(path: *const c_char) -> Result<String, String> {
+    if path.is_null() {
+        return Err("null file path".to_string());
+    }
+    let cstr = unsafe { std::ffi::CStr::from_ptr(path) };
+    match cstr.to_str() {
+        Ok(s) => Ok(s.to_owned()),
+        Err(_) => Err("file path is not valid UTF-8".to_string()),
+    }
 }
 
 pub struct MuxideFragmentedMuxer {
@@ -65,12 +150,9 @@ pub extern "C" fn muxide_new(
     height: u32,
     fps: f64,
 ) -> *mut MuxideMuxer {
-    let codec = match video_codec {
-        0 => VideoCodec::H264,
-        1 => VideoCodec::H265,
-        2 => VideoCodec::Av1,
-        3 => VideoCodec::Vp9,
-        _ => {
+    let codec = match decode_video_codec(video_codec) {
+        Some(c) => c,
+        None => {
             set_error(format!("invalid video codec: {}", video_codec));
             return ptr::null_mut();
         }
@@ -88,9 +170,10 @@ pub extern "C" fn muxide_new(
     };
 
     Box::into_raw(Box::new(MuxideMuxer {
-        inner: Some(muxer),
+        inner: Some(Sink::Memory(muxer)),
         output: Vec::new(),
         finished: false,
+        file_backed: false,
     }))
 }
 
@@ -122,24 +205,17 @@ pub extern "C" fn muxide_new_with_audio(
     sample_rate: u32,
     channels: u16,
 ) -> *mut MuxideMuxer {
-    let vcodec = match video_codec {
-        0 => VideoCodec::H264,
-        1 => VideoCodec::H265,
-        2 => VideoCodec::Av1,
-        3 => VideoCodec::Vp9,
-        _ => {
+    let vcodec = match decode_video_codec(video_codec) {
+        Some(c) => c,
+        None => {
             set_error(format!("invalid video codec: {}", video_codec));
             return ptr::null_mut();
         }
     };
 
-    let acodec = match audio_codec {
-        0 => AudioCodec::Aac(AacProfile::Lc),
-        1 => AudioCodec::Aac(AacProfile::Main),
-        2 => AudioCodec::Aac(AacProfile::He),
-        3 => AudioCodec::Aac(AacProfile::Hev2),
-        4 => AudioCodec::Opus,
-        _ => {
+    let acodec = match decode_audio_codec(audio_codec) {
+        Some(c) => c,
+        None => {
             set_error(format!("invalid audio codec: {}", audio_codec));
             return ptr::null_mut();
         }
@@ -158,9 +234,10 @@ pub extern "C" fn muxide_new_with_audio(
     };
 
     Box::into_raw(Box::new(MuxideMuxer {
-        inner: Some(muxer),
+        inner: Some(Sink::Memory(muxer)),
         output: Vec::new(),
         finished: false,
+        file_backed: false,
     }))
 }
 
@@ -171,6 +248,106 @@ pub extern "C" fn muxide_free(handle: *mut MuxideMuxer) {
             drop(Box::from_raw(handle));
         }
     }
+}
+
+/// Streaming file-backed constructor: opens `path` and muxes with
+/// `build_streaming()`. Reuses the write/finish/free functions; the
+/// output getters return 0 for file-backed handles.
+#[no_mangle]
+pub extern "C" fn muxide_new_file(
+    path: *const c_char,
+    video_codec: i32,
+    width: u32,
+    height: u32,
+    fps: f64,
+) -> *mut MuxideMuxer {
+    let codec = match decode_video_codec(video_codec) {
+        Some(c) => c,
+        None => {
+            set_error(format!("invalid video codec: {}", video_codec));
+            return ptr::null_mut();
+        }
+    };
+    let path = match decode_path(path) {
+        Ok(p) => p,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let file = match File::create(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            set_error(format!("cannot create file {}: {}", path, e));
+            return ptr::null_mut();
+        }
+    };
+    let muxer = match MuxerBuilder::new(BufWriter::new(file))
+        .video(codec, width, height, fps)
+        .with_fast_start(false)
+        .build_streaming()
+    {
+        Ok(m) => m,
+        Err(e) => {
+            set_error(e.to_string());
+            return ptr::null_mut();
+        }
+    };
+    Box::into_raw(Box::new(MuxideMuxer {
+        inner: Some(Sink::File(muxer)),
+        output: Vec::new(),
+        finished: false,
+        file_backed: true,
+    }))
+}
+
+/// Streaming audio-only file-backed constructor. Codec numbering matches
+/// [`muxide_new_with_audio`](muxide_new_with_audio).
+#[no_mangle]
+pub extern "C" fn muxide_new_file_audio_only(
+    path: *const c_char,
+    audio_codec: i32,
+    sample_rate: u32,
+    channels: u16,
+) -> *mut MuxideMuxer {
+    let acodec = match decode_audio_codec(audio_codec) {
+        Some(c) => c,
+        None => {
+            set_error(format!("invalid audio codec: {}", audio_codec));
+            return ptr::null_mut();
+        }
+    };
+    let path = match decode_path(path) {
+        Ok(p) => p,
+        Err(e) => {
+            set_error(e);
+            return ptr::null_mut();
+        }
+    };
+    let file = match File::create(&path) {
+        Ok(f) => f,
+        Err(e) => {
+            set_error(format!("cannot create file {}: {}", path, e));
+            return ptr::null_mut();
+        }
+    };
+    let muxer = match MuxerBuilder::new(BufWriter::new(file))
+        .audio(acodec, sample_rate, channels)
+        .with_fast_start(false)
+        .build_streaming()
+    {
+        Ok(m) => m,
+        Err(e) => {
+            set_error(e.to_string());
+            return ptr::null_mut();
+        }
+    };
+    Box::into_raw(Box::new(MuxideMuxer {
+        inner: Some(Sink::File(muxer)),
+        output: Vec::new(),
+        finished: false,
+        file_backed: true,
+    }))
 }
 
 // --- Writing frames ---
@@ -280,7 +457,19 @@ pub extern "C" fn muxide_finish(handle: *mut MuxideMuxer) -> i32 {
     };
     match inner.finish_in_place_with_stats() {
         Ok(_) => {
-            muxer.output = inner.into_writer();
+            match inner {
+                Sink::Memory(m) => {
+                    muxer.output = m.into_writer();
+                }
+                Sink::File(m) => {
+                    // Flush the buffered writer so the file is complete.
+                    let mut writer = m.into_writer();
+                    if let Err(e) = writer.flush() {
+                        set_error(e.to_string());
+                        return ERR_MUXER_ERROR;
+                    }
+                }
+            }
             muxer.finished = true;
             ERR_OK
         }
@@ -297,6 +486,10 @@ pub extern "C" fn muxide_output_length(handle: *const MuxideMuxer) -> usize {
         return 0;
     }
     let muxer = unsafe { &*handle };
+    if muxer.file_backed {
+        set_error("file-backed muxer has no in-memory output".to_string());
+        return 0;
+    }
     muxer.output.len()
 }
 
@@ -310,6 +503,10 @@ pub extern "C" fn muxide_output_copy(
         return 0;
     }
     let muxer = unsafe { &*handle };
+    if muxer.file_backed {
+        set_error("file-backed muxer has no in-memory output".to_string());
+        return 0;
+    }
     let copy_len = muxer.output.len().min(buf_len);
     if copy_len > 0 {
         unsafe {
