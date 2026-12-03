@@ -10,7 +10,7 @@ use crate::codec::vp9::is_vp9_keyframe;
 use crate::fragmented::{FragmentAudioConfig, FragmentConfig, FragmentedError, FragmentedMuxer};
 use crate::muxer::mp4::{Mp4AudioTrack, Mp4VideoTrack, Mp4Writer, Mp4WriterError, MEDIA_TIMESCALE};
 use std::fmt;
-use std::io::Write;
+use std::io::{Seek, Write};
 
 /// Enumeration of supported video codecs for the initial version.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,27 +426,22 @@ impl<Writer> MuxerBuilder<Writer> {
         self
     }
 
-    /// Finalise the builder and produce a `Muxer` instance.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error if required configuration is missing or invalid.
-    pub fn build(self) -> Result<Muxer<Writer>, MuxerError>
-    where
-        Writer: Write,
-    {
+    /// Shared track validation for [`build`](Self::build) and
+    /// [`build_streaming`](Self::build_streaming).
+    fn validated_tracks(
+        video: Option<(VideoCodec, u32, u32, f64)>,
+        audio: Option<(AudioCodec, u32, u16)>,
+    ) -> Result<(Option<VideoTrackConfig>, Option<AudioTrackConfig>), MuxerError> {
         // At least one track is required. Video-only, audio-only, and
         // video+audio configurations are all supported.
-        let video_track = self
-            .video
-            .map(|(codec, width, height, framerate)| VideoTrackConfig {
-                codec,
-                width,
-                height,
-                framerate,
-            });
+        let video_track = video.map(|(codec, width, height, framerate)| VideoTrackConfig {
+            codec,
+            width,
+            height,
+            framerate,
+        });
 
-        let audio_track = self.audio.and_then(|(codec, sample_rate, channels)| {
+        let audio_track = audio.and_then(|(codec, sample_rate, channels)| {
             if codec == AudioCodec::None {
                 None
             } else {
@@ -475,6 +470,20 @@ impl<Writer> MuxerBuilder<Writer> {
             }
         }
 
+        Ok((video_track, audio_track))
+    }
+
+    /// Finalise the builder and produce a `Muxer` instance.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if required configuration is missing or invalid.
+    pub fn build(self) -> Result<Muxer<Writer>, MuxerError>
+    where
+        Writer: Write,
+    {
+        let (video_track, audio_track) = Self::validated_tracks(self.video, self.audio)?;
+
         let mut writer = match &video_track {
             Some(video) => Mp4Writer::new(self.writer, video.codec),
             None => Mp4Writer::new_audio_only(self.writer),
@@ -487,22 +496,57 @@ impl<Writer> MuxerBuilder<Writer> {
             });
         }
 
-        Ok(Muxer {
+        Ok(Muxer::new(
             writer,
             video_track,
             audio_track,
-            metadata: self.metadata,
-            fast_start: self.fast_start,
-            first_video_pts: None,
-            last_video_pts: None,
-            last_video_dts: None,
-            last_audio_pts: None,
-            video_frame_count: 0,
-            audio_frame_count: 0,
-            finished: false,
-            current_video_pts: 0.0,
-            current_audio_pts: 0.0,
-        })
+            self.metadata,
+            self.fast_start,
+        ))
+    }
+
+    /// Finalise the builder and produce a streaming `Muxer` instance.
+    ///
+    /// Unlike [`build`](Self::build), sample payloads are written to the
+    /// output during `write_video` / `write_audio` and only sample metadata
+    /// is retained, so memory stays bounded by metadata instead of media.
+    /// The output layout is `ftyp`, then `mdat` (with a `largesize` header
+    /// patched at finish), then `moov` at the end. Requires `Write + Seek`;
+    /// cannot be combined with fast-start.
+    ///
+    /// # Errors
+    ///
+    /// Returns an error if required configuration is missing or invalid,
+    /// or if fast-start was requested.
+    pub fn build_streaming(self) -> Result<Muxer<Writer>, MuxerError>
+    where
+        Writer: Write + Seek,
+    {
+        let (video_track, audio_track) = Self::validated_tracks(self.video, self.audio)?;
+
+        if self.fast_start {
+            return Err(MuxerError::StreamingWithFastStart);
+        }
+
+        let mut writer = match &video_track {
+            Some(video) => Mp4Writer::new_streaming(self.writer, video.codec)?,
+            None => Mp4Writer::new_audio_only_streaming(self.writer)?,
+        };
+        if let Some(audio) = &audio_track {
+            writer.enable_audio(Mp4AudioTrack {
+                sample_rate: audio.sample_rate,
+                channels: audio.channels,
+                codec: audio.codec,
+            });
+        }
+
+        Ok(Muxer::new(
+            writer,
+            video_track,
+            audio_track,
+            self.metadata,
+            self.fast_start,
+        ))
     }
 
     /// Create a fragmented MP4 muxer.
@@ -781,6 +825,9 @@ pub enum MuxerError {
     ZeroVideoDuration { frame_index: u64 },
     /// `encode_audio` was called with `samples == 0`.
     ZeroAudioDuration { frame_index: u64 },
+    /// `build_streaming` cannot be combined with fast-start mode: the
+    /// streaming layout always places `moov` at the end of the file.
+    StreamingWithFastStart,
 }
 
 impl From<std::io::Error> for MuxerError {
@@ -905,11 +952,51 @@ impl fmt::Display for MuxerError {
                     "audio frame {frame_index} has sample count 0: samples must be greater than zero"
                 )
             }
+            MuxerError::StreamingWithFastStart => {
+                write!(
+                    f,
+                    "build_streaming cannot be combined with fast-start: the streaming layout always places moov at the end of the file"
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for MuxerError {}
+
+impl<Writer> Muxer<Writer> {
+    fn new(
+        writer: Mp4Writer<Writer>,
+        video_track: Option<VideoTrackConfig>,
+        audio_track: Option<AudioTrackConfig>,
+        metadata: Option<Metadata>,
+        fast_start: bool,
+    ) -> Self {
+        Self {
+            writer,
+            video_track,
+            audio_track,
+            metadata,
+            fast_start,
+            first_video_pts: None,
+            last_video_pts: None,
+            last_video_dts: None,
+            last_audio_pts: None,
+            video_frame_count: 0,
+            audio_frame_count: 0,
+            finished: false,
+            current_video_pts: 0.0,
+            current_audio_pts: 0.0,
+        }
+    }
+
+    /// Total retained sample payload bytes (always 0 in streaming mode).
+    #[doc(hidden)]
+    pub fn retained_payload_bytes(&self) -> usize {
+        self.writer.retained_payload_bytes()
+    }
+}
+
 impl<Writer: Write> Muxer<Writer> {
     /// Write a video frame to the container.
     ///
@@ -1093,6 +1180,7 @@ impl<Writer: Write> Muxer<Writer> {
                 std::io::ErrorKind::InvalidData,
                 "duration overflow",
             )),
+            Mp4WriterError::Io(err) => MuxerError::Io(err),
             Mp4WriterError::AlreadyFinalized => MuxerError::AlreadyFinished,
         }
     }

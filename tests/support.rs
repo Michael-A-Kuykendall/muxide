@@ -1,4 +1,4 @@
-use std::io::Write;
+use std::io::{Seek, Write};
 use std::sync::{Arc, Mutex};
 
 /// Thread-safe buffer that captures all writes for reuse in tests.
@@ -80,4 +80,50 @@ pub fn parse_boxes(data: &[u8]) -> Vec<Mp4Box> {
     }
 
     boxes
+}
+
+/// Seekable shared buffer for streaming-mode tests: `Write + Seek + Clone`
+/// over `Arc<Mutex<Cursor<Vec<u8>>>>`.
+#[allow(dead_code)]
+#[derive(Clone)]
+pub struct SharedSeekBuffer {
+    inner: Arc<Mutex<std::io::Cursor<Vec<u8>>>>,
+}
+
+impl SharedSeekBuffer {
+    /// Creates a new seekable shared buffer with a handle to the bytes.
+    #[allow(dead_code)]
+    pub fn new() -> (Self, Arc<Mutex<std::io::Cursor<Vec<u8>>>>) {
+        let inner = Arc::new(Mutex::new(std::io::Cursor::new(Vec::new())));
+        (
+            Self {
+                inner: inner.clone(),
+            },
+            inner,
+        )
+    }
+
+    /// Snapshots the bytes written so far.
+    #[allow(dead_code)]
+    pub fn bytes(
+        handle: &Arc<Mutex<std::io::Cursor<Vec<u8>>>>,
+    ) -> Vec<u8> {
+        handle.lock().unwrap().get_ref().clone()
+    }
+}
+
+impl Write for SharedSeekBuffer {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.lock().unwrap().write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Seek for SharedSeekBuffer {
+    fn seek(&mut self, pos: std::io::SeekFrom) -> std::io::Result<u64> {
+        self.inner.lock().unwrap().seek(pos)
+    }
 }

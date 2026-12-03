@@ -1,5 +1,5 @@
 use std::fmt;
-use std::io::{self, Write};
+use std::io::{self, Seek, SeekFrom, Write};
 
 use crate::api::{AacProfile, AudioCodec, Metadata, VideoCodec};
 use crate::assert_invariant;
@@ -44,6 +44,9 @@ pub struct Mp4Writer<Writer> {
     audio_last_delta: Option<u32>,
     finalized: bool,
     bytes_written: u64,
+    streaming: bool,
+    seek: Option<fn(&mut Writer, SeekFrom) -> io::Result<u64>>,
+    mdat_start: u64,
 }
 
 /// Simplified video track information used when writing the header.
@@ -384,6 +387,8 @@ pub enum Mp4WriterError {
     DurationOverflow,
     /// The writer has already been finalised.
     AlreadyFinalized,
+    /// Low-level IO error while streaming.
+    Io(io::Error),
 }
 
 impl fmt::Display for Mp4WriterError {
@@ -408,6 +413,7 @@ impl fmt::Display for Mp4WriterError {
             Mp4WriterError::VideoNotEnabled => write!(f, "video track not enabled"),
             Mp4WriterError::DurationOverflow => write!(f, "sample duration overflow"),
             Mp4WriterError::AlreadyFinalized => write!(f, "writer already finalised"),
+            Mp4WriterError::Io(err) => write!(f, "IO error: {}", err),
         }
     }
 }
@@ -445,6 +451,9 @@ impl<Writer: Write> Mp4Writer<Writer> {
             audio_last_delta: None,
             finalized: false,
             bytes_written: 0,
+            streaming: false,
+            seek: None,
+            mdat_start: 0,
         }
     }
 
@@ -562,15 +571,30 @@ impl<Writer: Write> Mp4Writer<Writer> {
             return Err(Mp4WriterError::DurationOverflow);
         }
 
-        self.video_meta.push(SampleMeta {
-            pts,
-            dts,
-            size: converted.len() as u32,
-            is_keyframe,
-            duration: None,
-            offset: None,
-        });
-        self.video_payloads.push(converted);
+        if self.streaming {
+            let seek = self.seek.expect("streaming writer always sets seek");
+            let pos = seek(&mut self.writer, SeekFrom::Current(0)).map_err(Mp4WriterError::Io)?;
+            Self::write_counted(&mut self.writer, &mut self.bytes_written, &converted)
+                .map_err(Mp4WriterError::Io)?;
+            self.video_meta.push(SampleMeta {
+                pts,
+                dts,
+                size: converted.len() as u32,
+                is_keyframe,
+                duration: None,
+                offset: Some(pos),
+            });
+        } else {
+            self.video_meta.push(SampleMeta {
+                pts,
+                dts,
+                size: converted.len() as u32,
+                is_keyframe,
+                duration: None,
+                offset: None,
+            });
+            self.video_payloads.push(converted);
+        }
         self.video_prev_pts = Some(dts); // Track DTS for monotonic check
         Ok(())
     }
@@ -640,15 +664,30 @@ impl<Writer: Write> Mp4Writer<Writer> {
             return Err(Mp4WriterError::DurationOverflow);
         }
 
-        self.audio_meta.push(SampleMeta {
-            pts,
-            dts: pts, // Audio: dts == pts (no B-frames)
-            size: sample_data.len() as u32,
-            is_keyframe: false,
-            duration: None,
-            offset: None,
-        });
-        self.audio_payloads.push(sample_data);
+        if self.streaming {
+            let seek = self.seek.expect("streaming writer always sets seek");
+            let pos = seek(&mut self.writer, SeekFrom::Current(0)).map_err(Mp4WriterError::Io)?;
+            Self::write_counted(&mut self.writer, &mut self.bytes_written, &sample_data)
+                .map_err(Mp4WriterError::Io)?;
+            self.audio_meta.push(SampleMeta {
+                pts,
+                dts: pts, // Audio: dts == pts (no B-frames)
+                size: sample_data.len() as u32,
+                is_keyframe: false,
+                duration: None,
+                offset: Some(pos),
+            });
+        } else {
+            self.audio_meta.push(SampleMeta {
+                pts,
+                dts: pts, // Audio: dts == pts (no B-frames)
+                size: sample_data.len() as u32,
+                is_keyframe: false,
+                duration: None,
+                offset: None,
+            });
+            self.audio_payloads.push(sample_data);
+        }
         self.audio_prev_pts = Some(pts);
         Ok(())
     }
@@ -691,7 +730,9 @@ impl<Writer: Write> Mp4Writer<Writer> {
                 )
             })?;
 
-        if fast_start {
+        if self.streaming {
+            self.finalize_streaming(video, metadata, &video_config)
+        } else if fast_start {
             self.finalize_fast_start(video, metadata, &video_config)
         } else {
             self.finalize_standard(video, metadata, &video_config)
@@ -1060,6 +1101,89 @@ impl<Writer: Write> Mp4Writer<Writer> {
         Ok(())
     }
 
+    /// Writes `moov` after a streaming session: patches the `mdat`
+    /// `largesize`, seeks to the end and appends `moov`. Every sample is
+    /// its own chunk; offsets come from the recorded write positions.
+    fn finalize_streaming(
+        &mut self,
+        video: &Mp4VideoTrack,
+        metadata: Option<&Metadata>,
+        video_config: &VideoConfig,
+    ) -> io::Result<()> {
+        let mut video_chunk_offsets = Vec::with_capacity(self.video_meta.len());
+        for meta in &self.video_meta {
+            video_chunk_offsets
+                .push(meta.offset.expect("streaming meta always has offset"));
+        }
+        let mut audio_chunk_offsets = Vec::with_capacity(self.audio_meta.len());
+        for meta in &self.audio_meta {
+            audio_chunk_offsets
+                .push(meta.offset.expect("streaming meta always has offset"));
+        }
+        let video_tables = SampleTables::from_samples(
+            &self.video_meta,
+            video_chunk_offsets,
+            1,
+            self.video_last_delta,
+        );
+        let audio_tables = SampleTables::from_samples(
+            &self.audio_meta,
+            audio_chunk_offsets,
+            1,
+            self.audio_last_delta,
+        );
+
+        let audio_present = self.audio_track.is_some();
+        let moov_box = if audio_present {
+            let audio_track = self
+                .audio_track
+                .as_ref()
+                .expect("audio_present implies track");
+            build_moov_box(
+                video,
+                &video_tables,
+                Some((audio_track, &audio_tables)),
+                video_config,
+                metadata,
+            )
+        } else {
+            build_moov_box(video, &video_tables, None, video_config, metadata)
+        };
+        self.finish_streaming_moov(&moov_box)
+    }
+
+    fn finalize_audio_only_streaming(&mut self, metadata: Option<&Metadata>) -> io::Result<()> {
+        let mut audio_chunk_offsets = Vec::with_capacity(self.audio_meta.len());
+        for meta in &self.audio_meta {
+            audio_chunk_offsets
+                .push(meta.offset.expect("streaming meta always has offset"));
+        }
+        let tables = SampleTables::from_samples(
+            &self.audio_meta,
+            audio_chunk_offsets,
+            1,
+            self.audio_last_delta,
+        );
+        let audio_track = self
+            .audio_track
+            .as_ref()
+            .expect("audio track checked in finalize_audio_only");
+        let moov_box = build_audio_only_moov_box(audio_track, &tables, metadata);
+        self.finish_streaming_moov(&moov_box)
+    }
+
+    /// Patches the `mdat` largesize, seeks to the end and appends `moov`.
+    fn finish_streaming_moov(&mut self, moov_box: &[u8]) -> io::Result<()> {
+        let seek = self.seek.expect("streaming writer always sets seek");
+        let end = seek(&mut self.writer, SeekFrom::End(0))?;
+        // Box length covers header + payload; never below the 16-byte header.
+        let largesize = (end - self.mdat_start).max(16);
+        seek(&mut self.writer, SeekFrom::Start(self.mdat_start + 8))?;
+        self.writer.write_all(&largesize.to_be_bytes())?;
+        seek(&mut self.writer, SeekFrom::End(0))?;
+        Self::write_counted(&mut self.writer, &mut self.bytes_written, moov_box)
+    }
+
     /// Finalises an audio-only MP4 file (no video track in `moov`).
     ///
     /// Requires audio to have been enabled with [`enable_audio`](Self::enable_audio).
@@ -1080,7 +1204,9 @@ impl<Writer: Write> Mp4Writer<Writer> {
             ));
         }
 
-        if fast_start {
+        if self.streaming {
+            self.finalize_audio_only_streaming(metadata)
+        } else if fast_start {
             self.finalize_audio_only_fast_start(metadata)
         } else {
             self.finalize_audio_only_standard(metadata)
@@ -1216,6 +1342,48 @@ impl<Writer: Write> Mp4Writer<Writer> {
             (*pts, kind_order, *idx)
         });
         schedule
+    }
+}
+
+impl<Writer> Mp4Writer<Writer> {
+    pub(crate) fn retained_payload_bytes(&self) -> usize {
+        self.video_payloads.iter().map(Vec::len).sum::<usize>()
+            + self.audio_payloads.iter().map(Vec::len).sum::<usize>()
+    }
+}
+
+impl<Writer: Write + Seek> Mp4Writer<Writer> {
+    /// Wraps the provided writer for streaming progressive MP4 output.
+    ///
+    /// Writes `ftyp` followed by a 16-byte `mdat` header (`largesize`
+    /// patched at finish) up front; sample payloads are written during
+    /// `write_*_sample` and never retained.
+    pub fn new_streaming(writer: Writer, video_codec: VideoCodec) -> io::Result<Self> {
+        let mut this = Self::with_video_codec(writer, Some(video_codec));
+        this.begin_streaming()?;
+        Ok(this)
+    }
+
+    /// Wraps the provided writer for streaming audio-only MP4 output.
+    pub fn new_audio_only_streaming(writer: Writer) -> io::Result<Self> {
+        let mut this = Self::with_video_codec(writer, None);
+        this.begin_streaming()?;
+        Ok(this)
+    }
+
+    fn begin_streaming(&mut self) -> io::Result<()> {
+        let ftyp_box = build_ftyp_box();
+        Self::write_counted(&mut self.writer, &mut self.bytes_written, &ftyp_box)?;
+        // 16-byte mdat header: size == 1, largesize patched at finish.
+        let mut header = Vec::with_capacity(16);
+        header.extend_from_slice(&1u32.to_be_bytes());
+        header.extend_from_slice(b"mdat");
+        header.extend_from_slice(&0u64.to_be_bytes());
+        Self::write_counted(&mut self.writer, &mut self.bytes_written, &header)?;
+        self.mdat_start = self.bytes_written - header.len() as u64;
+        self.seek = Some(<Writer as Seek>::seek);
+        self.streaming = true;
+        Ok(())
     }
 }
 
