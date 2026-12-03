@@ -105,7 +105,10 @@
 //! # }
 //! ```
 
+use std::borrow::Cow;
+
 use crate::api::AudioCodec;
+use crate::codec::h264::annexb_to_avcc;
 use crate::codec::opus_packet_samples;
 use crate::muxer::mp4::{
     build_mp4a_box, build_opus_box, check_aac_config, encode_language_code, Mp4AudioTrack,
@@ -126,6 +129,8 @@ pub enum FragmentedError {
     /// The AAC configuration is invalid (bad channels, or an HE/HEv2
     /// core rate that cannot be signaled).
     InvalidAacConfig { reason: String },
+    /// A video sample is neither length-prefixed nor Annex B.
+    MalformedVideoSample { reason: String },
 }
 
 impl std::error::Error for FragmentedError {}
@@ -154,6 +159,9 @@ impl std::fmt::Display for FragmentedError {
             }
             FragmentedError::InvalidAacConfig { reason } => {
                 write!(f, "invalid AAC configuration: {}", reason)
+            }
+            FragmentedError::MalformedVideoSample { reason } => {
+                write!(f, "malformed video sample: {}", reason)
             }
         }
     }
@@ -416,11 +424,21 @@ impl FragmentedMuxer {
         buf
     }
 
+    /// True for H.264/H.265 tracks, whose samples are NAL units that may
+    /// arrive Annex B or length-prefixed. Mirrors the codec selection in
+    /// `build_stsd_fmp4`: anything without an AV1 sequence header or a VP9
+    /// config is H.264/H.265. AV1 and VP9 samples pass through unchanged.
+    fn video_needs_nal_normalization(config: &FragmentConfig) -> bool {
+        config.av1_sequence_header.is_none() && config.vp9_config.is_none()
+    }
+
     /// Queue a video sample for the current fragment.
     ///
     /// - `pts`: Presentation timestamp in timescale units
     /// - `dts`: Decode timestamp in timescale units
-    /// - `data`: Sample data in MP4 length-prefixed format (4-byte NAL length prefixes)
+    /// - `data`: H.264/H.265 samples in Annex B or 4-byte length-prefixed
+    ///   format (Annex B is converted); AV1 length-prefixed OBUs and raw VP9
+    ///   frames pass through unchanged.
     /// - `is_sync`: True if this is a sync sample (keyframe)
     pub fn write_video(
         &mut self,
@@ -432,10 +450,15 @@ impl FragmentedMuxer {
         if !self.has_video {
             return Err(FragmentedError::VideoTrackNotConfigured);
         }
+        let normalized: Cow<[u8]> = if Self::video_needs_nal_normalization(&self.config) {
+            normalize_nal_sample(data)?
+        } else {
+            Cow::Borrowed(data)
+        };
         let sample = FragmentSample {
             pts,
             dts,
-            data: data.to_vec(),
+            data: normalized.into_owned(),
             is_sync,
         };
         self.video_track.push(sample)
@@ -943,6 +966,51 @@ fn build_stbl_fmp4(config: &FragmentConfig) -> Vec<u8> {
     payload.extend_from_slice(&stco);
 
     build_box(b"stbl", &payload)
+}
+
+/// Normalize an H.264/H.265 sample to 4-byte length-prefixed NAL units.
+/// A sample that walks exactly as length-prefixed NALs is used as-is;
+/// otherwise a sample starting with a start code is converted from Annex B.
+/// Anything else (including empty input) is an error.
+fn normalize_nal_sample(data: &[u8]) -> Result<Cow<'_, [u8]>, FragmentedError> {
+    if data.is_empty() {
+        return Err(FragmentedError::MalformedVideoSample {
+            reason: "empty video sample".to_string(),
+        });
+    }
+    let mut pos = 0;
+    let mut length_prefixed = true;
+    while pos < data.len() {
+        if data.len() - pos < 4 {
+            length_prefixed = false;
+            break;
+        }
+        let nal_len =
+            u32::from_be_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        if nal_len < 1 || pos + 4 + nal_len > data.len() {
+            length_prefixed = false;
+            break;
+        }
+        pos += 4 + nal_len;
+    }
+    if length_prefixed && pos == data.len() {
+        return Ok(Cow::Borrowed(data));
+    }
+    if data.starts_with(&[0, 0, 1]) || data.starts_with(&[0, 0, 0, 1]) {
+        let converted = annexb_to_avcc(data);
+        if converted.is_empty() {
+            return Err(FragmentedError::MalformedVideoSample {
+                reason: "Annex B sample converted to empty output".to_string(),
+            });
+        }
+        return Ok(Cow::Owned(converted));
+    }
+    Err(FragmentedError::MalformedVideoSample {
+        reason: format!(
+            "sample is neither length-prefixed nor Annex B ({} bytes)",
+            data.len()
+        ),
+    })
 }
 
 fn build_stsd_fmp4(config: &FragmentConfig) -> Vec<u8> {

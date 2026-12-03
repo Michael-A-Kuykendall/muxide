@@ -220,3 +220,82 @@ fn test_fragmented_vp9_basic() {
     assert!(segment.windows(4).any(|w| w == b"moof"));
     assert!(segment.windows(4).any(|w| w == b"mdat"));
 }
+
+fn h264_config() -> FragmentConfig {
+    FragmentConfig {
+        width: 1920,
+        height: 1080,
+        timescale: 90000,
+        fragment_duration_ms: 2000,
+        sps: vec![0x00, 0x00, 0x00, 0x01, 0x67],
+        pps: vec![0x00, 0x00, 0x00, 0x01, 0x68],
+        vps: None,
+        av1_sequence_header: None,
+        vp9_config: None,
+    }
+}
+
+/// Extract the `mdat` payload from a flushed segment.
+fn segment_mdat(segment: &[u8]) -> Vec<u8> {
+    let pos = segment
+        .windows(4)
+        .position(|w| w == b"mdat")
+        .expect("segment must contain mdat");
+    let start = pos - 4;
+    let size = u32::from_be_bytes(segment[start..start + 4].try_into().unwrap()) as usize;
+    assert!(size >= 8 && start + size <= segment.len());
+    segment[start + 8..start + size].to_vec()
+}
+
+#[test]
+fn annex_b_sample_is_stored_length_prefixed() {
+    let mut muxer = FragmentedMuxer::new(h264_config()).unwrap();
+    // Two NALs: 3-byte IDR (start code 00 00 00 01) + 2-byte slice (00 00 01).
+    let annexb = vec![0x00, 0x00, 0x00, 0x01, 0x65, 0xAA, 0xBB, 0x00, 0x00, 0x01, 0x61, 0xCC];
+    muxer.write_video(0, 0, &annexb, true).unwrap();
+    let segment = muxer.flush_segment().unwrap();
+    let mdat = segment_mdat(&segment);
+    assert_eq!(
+        mdat,
+        vec![0x00, 0x00, 0x00, 0x03, 0x65, 0xAA, 0xBB, 0x00, 0x00, 0x00, 0x02, 0x61, 0xCC],
+        "Annex B input must be converted to length-prefixed NALs"
+    );
+}
+
+#[test]
+fn length_prefixed_sample_is_stored_unchanged() {
+    let mut muxer = FragmentedMuxer::new(h264_config()).unwrap();
+    let prefixed = vec![0x00, 0x00, 0x00, 0x02, 0x61, 0xCC];
+    muxer.write_video(0, 0, &prefixed, true).unwrap();
+    let segment = muxer.flush_segment().unwrap();
+    assert_eq!(segment_mdat(&segment), prefixed);
+}
+
+#[test]
+fn garbage_sample_returns_malformed_video_sample() {
+    let mut muxer = FragmentedMuxer::new(h264_config()).unwrap();
+    assert!(matches!(
+        muxer.write_video(0, 0, &[0xFF; 10], true),
+        Err(FragmentedError::MalformedVideoSample { .. })
+    ));
+}
+
+#[test]
+fn empty_sample_returns_malformed_video_sample() {
+    let mut muxer = FragmentedMuxer::new(h264_config()).unwrap();
+    assert!(matches!(
+        muxer.write_video(0, 0, &[], true),
+        Err(FragmentedError::MalformedVideoSample { .. })
+    ));
+}
+
+#[test]
+fn length_one_nal_stays_length_prefixed() {
+    // A length-prefixed sample whose first NAL has length 1 (end-of-stream
+    // NAL) must not be mistaken for Annex B.
+    let mut muxer = FragmentedMuxer::new(h264_config()).unwrap();
+    let sample = vec![0x00, 0x00, 0x00, 0x01, 0x0B];
+    muxer.write_video(0, 0, &sample, true).unwrap();
+    let segment = muxer.flush_segment().unwrap();
+    assert_eq!(segment_mdat(&segment), sample);
+}
