@@ -87,6 +87,22 @@ func NewMuxerWithAudio(codec VideoCodec, width, height uint32, fps float64, acod
 	return m, nil
 }
 
+// NewFile creates a streaming file-backed muxer: ftyp, then mdat (with a
+// largesize header patched at finish), then moov, written directly to path.
+// Finish on a file-backed muxer returns the FFI "no in-memory output" error;
+// read the finished file from disk instead.
+func NewFile(path string, codec VideoCodec, width, height uint32, fps float64) (*Muxer, error) {
+	cpath := C.CString(path)
+	defer C.free(unsafe.Pointer(cpath))
+	h := C.muxide_new_file(cpath, C.int32_t(codec), C.uint32_t(width), C.uint32_t(height), C.double(fps))
+	if h == nil {
+		return nil, lastError()
+	}
+	m := &Muxer{ptr: h}
+	runtime.SetFinalizer(m, func(m *Muxer) { _ = m.Close() })
+	return m, nil
+}
+
 // WriteVideo appends a video sample. keyframe must be true for IDR samples.
 func (m *Muxer) WriteVideo(pts float64, data []byte, keyframe bool) error {
 	if m.ptr == nil {
@@ -149,6 +165,10 @@ func (m *Muxer) Finish() ([]byte, error) {
 		return nil, lastError()
 	}
 	length := uint64(C.muxide_output_length(m.ptr))
+	if length == 0 {
+		// File-backed muxers expose no in-memory output; surface the FFI error.
+		return nil, lastError()
+	}
 	out := make([]byte, length)
 	if length > 0 {
 		C.muxide_output_copy(m.ptr, (*C.uint8_t)(unsafe.Pointer(&out[0])), C.size_t(length))
