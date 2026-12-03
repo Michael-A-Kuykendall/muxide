@@ -1794,7 +1794,19 @@ pub(crate) fn build_mp4a_box(audio: &Mp4AudioTrack) -> Vec<u8> {
     payload.extend_from_slice(&16u16.to_be_bytes());
     payload.extend_from_slice(&0u16.to_be_bytes());
     payload.extend_from_slice(&0u16.to_be_bytes());
-    let rate_fixed = audio.sample_rate << 16;
+    // For HE/HEv2 the sample rate is the core rate; the entry reports the
+    // doubled output rate. Written as 0 above 65535 (16.16 fixed point).
+    let entry_rate: u64 = match audio.codec {
+        AudioCodec::Aac(AacProfile::He | AacProfile::Hev2) => {
+            u64::from(audio.sample_rate) * 2
+        }
+        _ => u64::from(audio.sample_rate),
+    };
+    let rate_fixed: u32 = if entry_rate > 65535 {
+        0
+    } else {
+        (entry_rate << 16) as u32
+    };
     payload.extend_from_slice(&rate_fixed.to_be_bytes());
     let esds = build_esds_box(audio);
     payload.extend_from_slice(&esds);
@@ -1848,27 +1860,110 @@ fn build_esds_box(audio: &Mp4AudioTrack) -> Vec<u8> {
     build_box(b"esds", &payload)
 }
 
-fn build_audio_specific_config(sample_rate: u32, channels: u16, profile: AacProfile) -> [u8; 2] {
-    let sfi = match sample_rate {
-        96000 => 0,
-        88200 => 1,
-        64000 => 2,
-        48000 => 3,
-        44100 => 4,
-        32000 => 5,
-        24000 => 6,
-        22050 => 7,
-        16000 => 8,
-        12000 => 9,
-        11025 => 10,
-        8000 => 11,
-        7350 => 12,
-        _ => 4,
-    };
+/// ISO 14496-3 Table 1.6 sampling-frequency index, or `None` for rates
+/// that need the explicit 24-bit escape (`sfi == 15`).
+fn sampling_frequency_index(rate: u32) -> Option<u8> {
+    match rate {
+        96000 => Some(0),
+        88200 => Some(1),
+        64000 => Some(2),
+        48000 => Some(3),
+        44100 => Some(4),
+        32000 => Some(5),
+        24000 => Some(6),
+        22050 => Some(7),
+        16000 => Some(8),
+        12000 => Some(9),
+        11025 => Some(10),
+        8000 => Some(11),
+        7350 => Some(12),
+        _ => None,
+    }
+}
+
+/// Validate an AAC configuration. `sample_rate` is always the ADTS/core
+/// rate. Returns the human-readable reason when invalid.
+pub(crate) fn check_aac_config(
+    sample_rate: u32,
+    channels: u16,
+    profile: AacProfile,
+) -> Result<(), String> {
+    if !(1..=7).contains(&channels) {
+        return Err(format!("AAC channels must be 1..=7, got {}", channels));
+    }
+    if matches!(profile, AacProfile::He | AacProfile::Hev2) {
+        if sample_rate > 48_000 {
+            return Err(format!(
+                "HE-AAC core rate must be <= 48000, got {}",
+                sample_rate
+            ));
+        }
+        if sampling_frequency_index(sample_rate.saturating_mul(2)).is_none() {
+            return Err(format!(
+                "HE-AAC output rate {} is not in the sampling-frequency table",
+                sample_rate * 2
+            ));
+        }
+        if matches!(profile, AacProfile::Hev2) && channels != 2 {
+            return Err(format!(
+                "HE-AACv2 requires decoded stereo output (channels == 2), got {}",
+                channels
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// MSB-first bit writer for AudioSpecificConfig records.
+struct AscBitWriter {
+    bytes: Vec<u8>,
+    acc: u8,
+    filled: u8,
+}
+
+impl AscBitWriter {
+    fn new() -> Self {
+        Self {
+            bytes: Vec::new(),
+            acc: 0,
+            filled: 0,
+        }
+    }
+
+    fn push(&mut self, mut value: u32, mut bits: u8) {
+        while bits > 0 {
+            let take = bits.min(8 - self.filled);
+            let shift = bits - take;
+            let chunk = ((value >> shift) & ((1u32 << take) - 1)) as u8;
+            // Wide shift: take can be 8 on a fresh byte, which overflows u8.
+            self.acc = (((self.acc as u16) << take) as u8) | chunk;
+            self.filled += take;
+            bits -= take;
+            value &= (1u32 << shift).wrapping_sub(1);
+            if self.filled == 8 {
+                self.bytes.push(self.acc);
+                self.acc = 0;
+                self.filled = 0;
+            }
+        }
+    }
+
+    fn finish(mut self) -> Vec<u8> {
+        if self.filled > 0 {
+            self.acc <<= 8 - self.filled;
+            self.bytes.push(self.acc);
+        }
+        self.bytes
+    }
+}
+
+fn build_audio_specific_config(sample_rate: u32, channels: u16, profile: AacProfile) -> Vec<u8> {
+    debug_assert!(
+        check_aac_config(sample_rate, channels, profile).is_ok(),
+        "build_audio_specific_config requires a validated AAC config"
+    );
     // ISO 14496-3 Table 1.1 — audioObjectType values.
-    // HE-AAC (5) and HE-AACv2 (29) technically require SBR/PS extension signaling
-    // beyond the two-byte ASC; the AOT is still encoded correctly here.
-    let aot: u8 = match profile {
+    let aot: u32 = match profile {
         AacProfile::Main => 1,
         AacProfile::Lc => 2,
         AacProfile::Ssr => 3,
@@ -1876,10 +1971,41 @@ fn build_audio_specific_config(sample_rate: u32, channels: u16, profile: AacProf
         AacProfile::He => 5,
         AacProfile::Hev2 => 29,
     };
-    let chan = (channels.min(15) as u8) & 0x0f;
-    let byte0 = (aot << 3) | (sfi >> 1);
-    let byte1 = ((sfi & 1) << 7) | (chan << 3);
-    [byte0, byte1]
+    let chan = u32::from(channels);
+    let mut w = AscBitWriter::new();
+    if matches!(profile, AacProfile::He | AacProfile::Hev2) {
+        // Explicit hierarchical signaling: core rate, channel config,
+        // doubled (output) rate, then the AAC-LC core.
+        w.push(aot, 5);
+        match sampling_frequency_index(sample_rate) {
+            Some(i) => w.push(u32::from(i), 4),
+            None => {
+                w.push(15, 4);
+                w.push(sample_rate, 24);
+            }
+        }
+        if matches!(profile, AacProfile::Hev2) {
+            w.push(1, 4);
+        } else {
+            w.push(chan, 4);
+        }
+        // 2x core is always tabled here (rejected otherwise upstream).
+        w.push(u32::from(sampling_frequency_index(sample_rate * 2).unwrap_or(3)), 4);
+        w.push(2, 5);
+        w.push(0, 3);
+    } else {
+        w.push(aot, 5);
+        match sampling_frequency_index(sample_rate) {
+            Some(i) => w.push(u32::from(i), 4),
+            None => {
+                w.push(15, 4);
+                w.push(sample_rate, 24);
+            }
+        }
+        w.push(chan, 4);
+        w.push(0, 3);
+    }
+    w.finish()
 }
 
 /// Build an Opus sample entry box.
@@ -3258,39 +3384,68 @@ mod tests {
         // Test standard AAC sample rates (AAC-LC profile)
         assert_eq!(
             build_audio_specific_config(44100, 2, AacProfile::Lc),
-            [0x12, 0x10]
+            vec![0x12, 0x10]
         ); // 44100 Hz, stereo
         assert_eq!(
             build_audio_specific_config(48000, 2, AacProfile::Lc),
-            [0x11, 0x90]
+            vec![0x11, 0x90]
         ); // 48000 Hz, stereo
         assert_eq!(
             build_audio_specific_config(22050, 1, AacProfile::Lc),
-            [0x13, 0x88]
+            vec![0x13, 0x88]
         ); // 22050 Hz, mono
         assert_eq!(
             build_audio_specific_config(8000, 1, AacProfile::Lc),
-            [0x15, 0x88]
+            vec![0x15, 0x88]
         ); // 8000 Hz, mono
     }
 
     #[test]
-    fn build_audio_specific_config_edge_cases() {
-        // Test non-standard rate (should default to 44100)
+    fn build_audio_specific_config_exact_bytes() {
+        // LC 96000 stereo.
         assert_eq!(
-            build_audio_specific_config(12345, 2, AacProfile::Lc),
-            [0x12, 0x10]
+            build_audio_specific_config(96000, 2, AacProfile::Lc),
+            vec![0x10, 0x10]
         );
+        // LC 44100 six channels.
+        assert_eq!(
+            build_audio_specific_config(44100, 6, AacProfile::Lc),
+            vec![0x12, 0x30]
+        );
+        // LC with a non-table rate uses the explicit-frequency escape.
+        assert_eq!(
+            build_audio_specific_config(37800, 1, AacProfile::Lc),
+            vec![0x17, 0x80, 0x49, 0xD4, 0x08]
+        );
+        // HE 24000 stereo: hierarchical SBR signaling, core AOT 2.
+        assert_eq!(
+            build_audio_specific_config(24000, 2, AacProfile::He),
+            vec![0x2B, 0x11, 0x88, 0x00]
+        );
+        // HEv2 24000: parametric-stereo signaling, channel config 1.
+        assert_eq!(
+            build_audio_specific_config(24000, 2, AacProfile::Hev2),
+            vec![0xEB, 0x09, 0x88, 0x00]
+        );
+        // HE with a non-table core rate escapes the core rate explicitly
+        // (3675 Hz core, 7350 Hz SBR output).
+        assert_eq!(
+            build_audio_specific_config(3675, 2, AacProfile::He),
+            vec![0x2F, 0x80, 0x07, 0x2D, 0x96, 0x08, 0x00]
+        );
+    }
 
-        // Test channel limits (max 15 channels)
-        assert_eq!(
-            build_audio_specific_config(44100, 16, AacProfile::Lc),
-            [0x12, 0x78]
-        ); // 15 channels max
-        assert_eq!(
-            build_audio_specific_config(44100, 0, AacProfile::Lc),
-            [0x12, 0x00]
-        ); // 0 channels
+    #[test]
+    fn check_aac_config_rejections() {
+        assert!(check_aac_config(44100, 0, AacProfile::Lc).is_err());
+        assert!(check_aac_config(44100, 8, AacProfile::Lc).is_err());
+        assert!(check_aac_config(64000, 2, AacProfile::He).is_err());
+        assert!(check_aac_config(44100, 2, AacProfile::He).is_ok());
+        assert!(check_aac_config(24000, 2, AacProfile::He).is_ok());
+        assert!(check_aac_config(3675, 2, AacProfile::He).is_ok());
+        assert!(check_aac_config(24000, 1, AacProfile::Hev2).is_err());
+        assert!(check_aac_config(24000, 2, AacProfile::Hev2).is_ok());
+        assert!(check_aac_config(44100, 2, AacProfile::Lc).is_ok());
     }
 
     #[test]

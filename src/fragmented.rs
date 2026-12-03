@@ -107,7 +107,9 @@
 
 use crate::api::AudioCodec;
 use crate::codec::opus_packet_samples;
-use crate::muxer::mp4::{build_mp4a_box, build_opus_box, encode_language_code, Mp4AudioTrack};
+use crate::muxer::mp4::{
+    build_mp4a_box, build_opus_box, check_aac_config, encode_language_code, Mp4AudioTrack,
+};
 
 /// Errors that can occur during fragmented MP4 muxing.
 #[derive(Debug, Clone, PartialEq)]
@@ -121,6 +123,9 @@ pub enum FragmentedError {
     VideoTrackNotConfigured,
     /// Video width or height is outside `1..=65535`.
     InvalidDimensions { width: u32, height: u32 },
+    /// The AAC configuration is invalid (bad channels, or an HE/HEv2
+    /// core rate that cannot be signaled).
+    InvalidAacConfig { reason: String },
 }
 
 impl std::error::Error for FragmentedError {}
@@ -146,6 +151,9 @@ impl std::fmt::Display for FragmentedError {
                     f,
                     "video dimensions {width}x{height} are outside the supported range 1..=65535"
                 )
+            }
+            FragmentedError::InvalidAacConfig { reason } => {
+                write!(f, "invalid AAC configuration: {}", reason)
             }
         }
     }
@@ -324,6 +332,13 @@ impl FragmentedMuxer {
         if audio.codec == AudioCodec::None {
             return Err(FragmentedError::AudioTrackNotConfigured);
         }
+        if let AudioCodec::Aac(profile) = audio.codec {
+            if let Err(reason) =
+                check_aac_config(audio.sample_rate, audio.channels, profile)
+            {
+                return Err(FragmentedError::InvalidAacConfig { reason });
+            }
+        }
         validate_visual_dimensions(config.width, config.height)?;
         Ok(Self {
             config,
@@ -349,6 +364,13 @@ impl FragmentedMuxer {
     pub fn new_audio_only(audio: FragmentAudioConfig) -> Result<Self, FragmentedError> {
         if audio.codec == AudioCodec::None {
             return Err(FragmentedError::AudioTrackNotConfigured);
+        }
+        if let AudioCodec::Aac(profile) = audio.codec {
+            if let Err(reason) =
+                check_aac_config(audio.sample_rate, audio.channels, profile)
+            {
+                return Err(FragmentedError::InvalidAacConfig { reason });
+            }
         }
         let timescale = audio.sample_rate.max(1);
         let config = FragmentConfig {

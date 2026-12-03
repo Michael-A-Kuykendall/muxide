@@ -453,6 +453,18 @@ impl<Writer> MuxerBuilder<Writer> {
             }
         });
 
+        if let Some(track) = &audio_track {
+            if let AudioCodec::Aac(profile) = track.codec {
+                if let Err(reason) = crate::muxer::mp4::check_aac_config(
+                    track.sample_rate,
+                    track.channels,
+                    profile,
+                ) {
+                    return Err(MuxerError::InvalidAacConfig { reason });
+                }
+            }
+        }
+
         if video_track.is_none() && audio_track.is_none() {
             return Err(MuxerError::MissingTrackConfig);
         }
@@ -828,6 +840,9 @@ pub enum MuxerError {
     /// `build_streaming` cannot be combined with fast-start mode: the
     /// streaming layout always places `moov` at the end of the file.
     StreamingWithFastStart,
+    /// The AAC configuration is invalid (bad channels, or an HE/HEv2
+    /// core rate that cannot be signaled).
+    InvalidAacConfig { reason: String },
 }
 
 impl From<std::io::Error> for MuxerError {
@@ -957,6 +972,9 @@ impl fmt::Display for MuxerError {
                     f,
                     "build_streaming cannot be combined with fast-start: the streaming layout always places moov at the end of the file"
                 )
+            }
+            MuxerError::InvalidAacConfig { reason } => {
+                write!(f, "invalid AAC configuration: {}", reason)
             }
         }
     }
