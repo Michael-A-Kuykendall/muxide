@@ -73,7 +73,7 @@ struct SampleTables {
     durations: Vec<u32>,
     sizes: Vec<u32>,
     keyframes: Vec<u32>,
-    chunk_offsets: Vec<u32>,
+    chunk_offsets: Vec<u64>,
     samples_per_chunk: u32,
     cts_offsets: Vec<i32>, // Composition time offsets (pts - dts) for ctts box
     has_bframes: bool,     // True if any sample has pts != dts
@@ -82,7 +82,7 @@ struct SampleTables {
 impl SampleTables {
     fn from_samples(
         samples: &[SampleMeta],
-        chunk_offsets: Vec<u32>,
+        chunk_offsets: Vec<u64>,
         samples_per_chunk: u32,
         fallback_duration: Option<u32>,
     ) -> Self {
@@ -721,23 +721,12 @@ impl<Writer: Write> Mp4Writer<Writer> {
                         })?;
                 }
 
-                let mdat_size = 8u64 + payload_size;
-                if mdat_size > u32::MAX as u64 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "MP4 MDAT box size exceeds u32::MAX",
-                    ));
-                }
-                Self::write_counted(
-                    &mut self.writer,
-                    &mut self.bytes_written,
-                    &(mdat_size as u32).to_be_bytes(),
-                )?;
-                Self::write_counted(&mut self.writer, &mut self.bytes_written, b"mdat")?;
+                let mdat_header = write_mdat_header(payload_size);
+                Self::write_counted(&mut self.writer, &mut self.bytes_written, &mdat_header)?;
                 for payload in &self.video_payloads {
                     Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
                 }
-                Some(ftyp_len + 8)
+                Some(u64::from(ftyp_len) + mdat_header.len() as u64)
             } else {
                 None
             };
@@ -774,41 +763,29 @@ impl<Writer: Write> Mp4Writer<Writer> {
                 })?;
         }
 
-        let mdat_size = 8u64 + total_payload_size;
-        if mdat_size > u32::MAX as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MP4 MDAT box size exceeds u32::MAX",
-            ));
-        }
-        Self::write_counted(
-            &mut self.writer,
-            &mut self.bytes_written,
-            &(mdat_size as u32).to_be_bytes(),
-        )?;
-        Self::write_counted(&mut self.writer, &mut self.bytes_written, b"mdat")?;
+        let mdat_header = write_mdat_header(total_payload_size);
+        let mdat_header_len = mdat_header.len() as u64;
+        Self::write_counted(&mut self.writer, &mut self.bytes_written, &mdat_header)?;
 
         // Write interleaved samples and collect chunk offsets
         let schedule = self.compute_interleave_schedule();
         let mut video_chunk_offsets = Vec::with_capacity(self.video_meta.len());
         let mut audio_chunk_offsets = Vec::with_capacity(self.audio_meta.len());
-        let mut cursor = ftyp_len + 8; // After ftyp + mdat header
+        let mut cursor = u64::from(ftyp_len) + mdat_header_len; // After ftyp + mdat header
 
         for (_, kind, idx) in schedule {
             match kind {
                 TrackKind::Video => {
                     video_chunk_offsets.push(cursor);
                     let payload = &self.video_payloads[idx];
-                    let sample_len = payload.len() as u32;
                     Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
-                    cursor += sample_len;
+                    cursor += payload.len() as u64;
                 }
                 TrackKind::Audio => {
                     audio_chunk_offsets.push(cursor);
                     let payload = &self.audio_payloads[idx];
-                    let sample_len = payload.len() as u32;
                     Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
-                    cursor += sample_len;
+                    cursor += payload.len() as u64;
                 }
             }
         }
@@ -865,14 +842,8 @@ impl<Writer: Write> Mp4Writer<Writer> {
                     io::Error::new(io::ErrorKind::InvalidData, "MP4 payload size overflow")
                 })?;
         }
-        let mdat_header_size = 8u64;
-        let mdat_total_size = mdat_header_size + mdat_payload_size;
-        if mdat_total_size > u32::MAX as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MP4 MDAT box size exceeds u32::MAX",
-            ));
-        }
+        let mdat_header = write_mdat_header(mdat_payload_size);
+        let mdat_header_size = mdat_header.len() as u64;
 
         let audio_present = self.audio_track.is_some();
 
@@ -883,9 +854,9 @@ impl<Writer: Write> Mp4Writer<Writer> {
             let schedule = self.compute_interleave_schedule();
 
             // Placeholder offsets - will be recalculated after we know moov size
-            let mut video_offsets = Vec::with_capacity(self.video_meta.len());
-            let mut audio_offsets = Vec::with_capacity(self.audio_meta.len());
-            let mut cursor = 0u32;
+            let mut video_offsets: Vec<u64> = Vec::with_capacity(self.video_meta.len());
+            let mut audio_offsets: Vec<u64> = Vec::with_capacity(self.audio_meta.len());
+            let mut cursor = 0u64;
             for (_, kind, _) in &schedule {
                 match kind {
                     TrackKind::Video => {
@@ -917,7 +888,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
             let chunk_offsets = if self.video_meta.is_empty() {
                 Vec::new()
             } else {
-                vec![0u32] // Single placeholder chunk offset (will be replaced with real value)
+                vec![0u64] // Single placeholder chunk offset (will be replaced with real value)
             };
             let samples_per_chunk = if self.video_meta.is_empty() {
                 0
@@ -956,34 +927,24 @@ impl<Writer: Write> Mp4Writer<Writer> {
         // Now we know: mdat starts at ftyp_len + moov_len
         let mdat_data_start = ftyp_len + moov_len + mdat_header_size;
 
-        // Rebuild moov with correct offsets
-        let (final_video_tables, final_audio_tables) = if audio_present {
+        // Rebuild moov with correct offsets. The final moov can be larger
+        // than the placeholder when chunk offsets exceed u32::MAX (stco ->
+        // co64), which moves mdat_data_start; adjusted once below if so.
+        let (mut final_video_tables, mut final_audio_tables) = if audio_present {
             let schedule = self.compute_interleave_schedule();
 
-            let mut video_offsets: Vec<u32> = Vec::with_capacity(self.video_meta.len());
-            let mut audio_offsets: Vec<u32> = Vec::with_capacity(self.audio_meta.len());
+            let mut video_offsets: Vec<u64> = Vec::with_capacity(self.video_meta.len());
+            let mut audio_offsets: Vec<u64> = Vec::with_capacity(self.audio_meta.len());
             let mut cursor = mdat_data_start;
 
             for (_, kind, idx) in &schedule {
                 match kind {
                     TrackKind::Video => {
-                        if cursor > u32::MAX as u64 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "MP4 chunk offset exceeds u32::MAX",
-                            ));
-                        }
-                        video_offsets.push(cursor as u32);
+                        video_offsets.push(cursor);
                         cursor += u64::from(self.video_meta[*idx].size);
                     }
                     TrackKind::Audio => {
-                        if cursor > u32::MAX as u64 {
-                            return Err(io::Error::new(
-                                io::ErrorKind::InvalidData,
-                                "MP4 chunk offset exceeds u32::MAX",
-                            ));
-                        }
-                        audio_offsets.push(cursor as u32);
+                        audio_offsets.push(cursor);
                         cursor += u64::from(self.audio_meta[*idx].size);
                     }
                 }
@@ -1007,13 +968,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
             let chunk_offsets = if self.video_meta.is_empty() {
                 Vec::new()
             } else {
-                if mdat_data_start > u32::MAX as u64 {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "MP4 chunk offset exceeds u32::MAX",
-                    ));
-                }
-                vec![mdat_data_start as u32]
+                vec![mdat_data_start]
             };
             let samples_per_chunk = if self.video_meta.is_empty() {
                 0
@@ -1029,7 +984,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
             (video_tables, None)
         };
 
-        let final_moov = if let Some(ref audio_tables) = final_audio_tables {
+        let mut final_moov = if let Some(ref audio_tables) = final_audio_tables {
             let audio_track = self.audio_track.as_ref().unwrap();
             build_moov_box(
                 video,
@@ -1042,15 +997,38 @@ impl<Writer: Write> Mp4Writer<Writer> {
             build_moov_box(video, &final_video_tables, None, video_config, metadata)
         };
 
+        // One-shot co64 adjustment: if the final moov grew past the
+        // placeholder (stco -> co64), shift every chunk offset forward.
+        // Offsets only grow, so one pass reaches the fixpoint.
+        let actual_start = ftyp_len + final_moov.len() as u64 + mdat_header_size;
+        if actual_start != mdat_data_start {
+            let delta = actual_start - mdat_data_start;
+            for offset in &mut final_video_tables.chunk_offsets {
+                *offset += delta;
+            }
+            if let Some(ref mut audio_tables) = final_audio_tables {
+                for offset in &mut audio_tables.chunk_offsets {
+                    *offset += delta;
+                }
+            }
+            final_moov = if let Some(ref audio_tables) = final_audio_tables {
+                let audio_track = self.audio_track.as_ref().unwrap();
+                build_moov_box(
+                    video,
+                    &final_video_tables,
+                    Some((audio_track, audio_tables)),
+                    video_config,
+                    metadata,
+                )
+            } else {
+                build_moov_box(video, &final_video_tables, None, video_config, metadata)
+            };
+        }
+
         // Write: ftyp → moov → mdat header → samples
         Self::write_counted(&mut self.writer, &mut self.bytes_written, &ftyp_box)?;
         Self::write_counted(&mut self.writer, &mut self.bytes_written, &final_moov)?;
-        Self::write_counted(
-            &mut self.writer,
-            &mut self.bytes_written,
-            &(mdat_total_size as u32).to_be_bytes(),
-        )?;
-        Self::write_counted(&mut self.writer, &mut self.bytes_written, b"mdat")?;
+        Self::write_counted(&mut self.writer, &mut self.bytes_written, &mdat_header)?;
 
         // Write samples in interleaved order
         if audio_present {
@@ -1128,23 +1106,12 @@ impl<Writer: Write> Mp4Writer<Writer> {
 
         let chunk_offset = if !self.audio_meta.is_empty() {
             let payload_size = self.audio_mdat_payload_size()?;
-            let mdat_size = 8u64 + payload_size;
-            if mdat_size > u32::MAX as u64 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "MP4 MDAT box size exceeds u32::MAX",
-                ));
-            }
-            Self::write_counted(
-                &mut self.writer,
-                &mut self.bytes_written,
-                &(mdat_size as u32).to_be_bytes(),
-            )?;
-            Self::write_counted(&mut self.writer, &mut self.bytes_written, b"mdat")?;
+            let mdat_header = write_mdat_header(payload_size);
+            Self::write_counted(&mut self.writer, &mut self.bytes_written, &mdat_header)?;
             for payload in &self.audio_payloads {
                 Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
             }
-            Some(ftyp_len + 8)
+            Some(u64::from(ftyp_len) + mdat_header.len() as u64)
         } else {
             None
         };
@@ -1173,14 +1140,8 @@ impl<Writer: Write> Mp4Writer<Writer> {
         let ftyp_len = ftyp_box.len() as u64;
 
         let mdat_payload_size = self.audio_mdat_payload_size()?;
-        let mdat_header_size = 8u64;
-        let mdat_total_size = mdat_header_size + mdat_payload_size;
-        if mdat_total_size > u32::MAX as u64 {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "MP4 MDAT box size exceeds u32::MAX",
-            ));
-        }
+        let mdat_header = write_mdat_header(mdat_payload_size);
+        let mdat_header_size = mdat_header.len() as u64;
 
         let audio_track = self
             .audio_track
@@ -1191,7 +1152,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
         let (placeholder_offsets, samples_per_chunk) = if self.audio_meta.is_empty() {
             (Vec::new(), 0)
         } else {
-            (vec![0u32], self.audio_meta.len() as u32)
+            (vec![0u64], self.audio_meta.len() as u32)
         };
         let placeholder_tables = SampleTables::from_samples(
             &self.audio_meta,
@@ -1208,31 +1169,31 @@ impl<Writer: Write> Mp4Writer<Writer> {
         let chunk_offsets = if self.audio_meta.is_empty() {
             Vec::new()
         } else {
-            if mdat_data_start > u32::MAX as u64 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "MP4 chunk offset exceeds u32::MAX",
-                ));
-            }
-            vec![mdat_data_start as u32]
+            vec![mdat_data_start]
         };
-        let final_tables = SampleTables::from_samples(
+        let mut final_tables = SampleTables::from_samples(
             &self.audio_meta,
             chunk_offsets,
             samples_per_chunk,
             self.audio_last_delta,
         );
-        let final_moov = build_audio_only_moov_box(audio_track, &final_tables, metadata);
+        let mut final_moov = build_audio_only_moov_box(audio_track, &final_tables, metadata);
+
+        // One-shot co64 adjustment (see finalize_fast_start): if the final
+        // moov grew past the placeholder, shift every chunk offset forward.
+        let actual_start = ftyp_len + final_moov.len() as u64 + mdat_header_size;
+        if actual_start != mdat_data_start {
+            let delta = actual_start - mdat_data_start;
+            for offset in &mut final_tables.chunk_offsets {
+                *offset += delta;
+            }
+            final_moov = build_audio_only_moov_box(audio_track, &final_tables, metadata);
+        }
 
         // Write: ftyp → moov → mdat header → samples
         Self::write_counted(&mut self.writer, &mut self.bytes_written, &ftyp_box)?;
         Self::write_counted(&mut self.writer, &mut self.bytes_written, &final_moov)?;
-        Self::write_counted(
-            &mut self.writer,
-            &mut self.bytes_written,
-            &(mdat_total_size as u32).to_be_bytes(),
-        )?;
-        Self::write_counted(&mut self.writer, &mut self.bytes_written, b"mdat")?;
+        Self::write_counted(&mut self.writer, &mut self.bytes_written, &mdat_header)?;
         for payload in &self.audio_payloads {
             Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
         }
@@ -1630,7 +1591,7 @@ fn build_audio_stbl_box(audio: &Mp4AudioTrack, tables: &SampleTables) -> Vec<u8>
     let stts_box = build_stts_box(&tables.durations);
     let stsc_box = build_stsc_box(tables.samples_per_chunk, tables.chunk_offsets.len() as u32);
     let stsz_box = build_stsz_box(&tables.sizes);
-    let stco_box = build_stco_box(&tables.chunk_offsets);
+    let stco_box = build_chunk_offset_box(&tables.chunk_offsets);
 
     let mut payload = Vec::new();
     payload.extend_from_slice(&stsd_box);
@@ -1888,7 +1849,7 @@ fn build_stbl_box(
     let stts_box = build_stts_box(&tables.durations);
     let stsc_box = build_stsc_box(tables.samples_per_chunk, tables.chunk_offsets.len() as u32);
     let stsz_box = build_stsz_box(&tables.sizes);
-    let stco_box = build_stco_box(&tables.chunk_offsets);
+    let stco_box = build_chunk_offset_box(&tables.chunk_offsets);
 
     let mut payload = Vec::new();
     payload.extend_from_slice(&stsd_box);
@@ -1981,7 +1942,18 @@ fn build_stsz_box(sizes: &[u32]) -> Vec<u8> {
     build_box(b"stsz", &payload)
 }
 
-fn build_stco_box(chunk_offsets: &[u32]) -> Vec<u8> {
+fn build_stco_box(chunk_offsets: &[u64]) -> Vec<u8> {
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&0u32.to_be_bytes());
+
+    payload.extend_from_slice(&(chunk_offsets.len() as u32).to_be_bytes());
+    for offset in chunk_offsets {
+        payload.extend_from_slice(&(*offset as u32).to_be_bytes());
+    }
+    build_box(b"stco", &payload)
+}
+
+fn build_co64_box(chunk_offsets: &[u64]) -> Vec<u8> {
     let mut payload = Vec::new();
     payload.extend_from_slice(&0u32.to_be_bytes());
 
@@ -1989,7 +1961,38 @@ fn build_stco_box(chunk_offsets: &[u32]) -> Vec<u8> {
     for offset in chunk_offsets {
         payload.extend_from_slice(&offset.to_be_bytes());
     }
-    build_box(b"stco", &payload)
+    build_box(b"co64", &payload)
+}
+
+/// Emit the chunk-offset box: `stco`, or `co64` when any offset exceeds
+/// `u32::MAX`. Small files keep byte-identical `stco` output.
+fn build_chunk_offset_box(offsets: &[u64]) -> Vec<u8> {
+    let needs_co64 = offsets
+        .iter()
+        .max()
+        .is_some_and(|max| *max > u32::MAX as u64);
+    if needs_co64 {
+        build_co64_box(offsets)
+    } else {
+        build_stco_box(offsets)
+    }
+}
+
+/// Build the `mdat` box header for `total_payload` bytes of sample data:
+/// the 8-byte form, or the 16-byte `largesize` form above `u32::MAX`.
+fn write_mdat_header(total_payload: u64) -> Vec<u8> {
+    if 8u64 + total_payload <= u32::MAX as u64 {
+        let mut header = Vec::with_capacity(8);
+        header.extend_from_slice(&((8 + total_payload) as u32).to_be_bytes());
+        header.extend_from_slice(b"mdat");
+        header
+    } else {
+        let mut header = Vec::with_capacity(16);
+        header.extend_from_slice(&1u32.to_be_bytes());
+        header.extend_from_slice(b"mdat");
+        header.extend_from_slice(&(16 + total_payload).to_be_bytes());
+        header
+    }
 }
 
 fn build_stss_box(keyframes: &[u32]) -> Vec<u8> {
@@ -3220,6 +3223,45 @@ mod tests {
         assert_eq!(box_data[8..12], [0, 0, 0, 0]); // version/flags = 0
         assert_eq!(box_data[12..16], [0, 0, 0, 1]); // entry_count = 1
         assert_eq!(box_data[16..20], [0, 0, 0x03, 0xe8]); // offset[0] = 1000
+    }
+
+    #[test]
+    fn chunk_offset_box_selects_stco_at_u32_max() {
+        let box_data = build_chunk_offset_box(&[0, 100, u32::MAX as u64]);
+        assert_eq!(&box_data[4..8], b"stco");
+        // stco entry width stays 4 bytes.
+        assert_eq!(box_data.len(), 8 + 8 + 3 * 4);
+    }
+
+    #[test]
+    fn chunk_offset_box_selects_co64_above_u32_max() {
+        let box_data = build_chunk_offset_box(&[u32::MAX as u64 + 1]);
+        assert_eq!(&box_data[4..8], b"co64");
+        assert_eq!(box_data.len(), 8 + 8 + 8);
+        assert_eq!(
+            u64::from_be_bytes(box_data[16..24].try_into().unwrap()),
+            u32::MAX as u64 + 1
+        );
+        // Empty tables stay stco.
+        let empty = build_chunk_offset_box(&[]);
+        assert_eq!(&empty[4..8], b"stco");
+    }
+
+    #[test]
+    fn mdat_header_form_depends_on_payload_size() {
+        let small = write_mdat_header(100);
+        assert_eq!(small.len(), 8);
+        assert_eq!(&small[4..8], b"mdat");
+        assert_eq!(u32::from_be_bytes(small[0..4].try_into().unwrap()), 108);
+
+        let big = write_mdat_header(u32::MAX as u64);
+        assert_eq!(big.len(), 16);
+        assert_eq!(u32::from_be_bytes(big[0..4].try_into().unwrap()), 1);
+        assert_eq!(&big[4..8], b"mdat");
+        assert_eq!(
+            u64::from_be_bytes(big[8..16].try_into().unwrap()),
+            16 + u32::MAX as u64
+        );
     }
 
     #[test]

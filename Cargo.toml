@@ -41,6 +41,9 @@ tokio = { version = "1", features = ["io-util", "rt", "macros"], optional = true
 
 [features]
 default = ["cli"]
+# Opt-in gate for the >4 GiB buffered-writer test (tests/large_offsets.rs),
+# which holds ~4.3 GB in memory by design.
+large-tests = []
 cli = ["dep:clap", "dep:indicatif"]
 wasm = ["wasm-bindgen"]
 async = ["dep:tokio"]
