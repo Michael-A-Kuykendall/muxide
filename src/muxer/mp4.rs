@@ -32,12 +32,14 @@ pub enum VideoConfig {
 pub struct Mp4Writer<Writer> {
     writer: Writer,
     video_codec: Option<VideoCodec>,
-    video_samples: Vec<SampleInfo>,
+    video_meta: Vec<SampleMeta>,
+    video_payloads: Vec<Vec<u8>>,
     video_prev_pts: Option<u64>,
     video_last_delta: Option<u32>,
     video_config: Option<VideoConfig>,
     audio_track: Option<Mp4AudioTrack>,
-    audio_samples: Vec<SampleInfo>,
+    audio_meta: Vec<SampleMeta>,
+    audio_payloads: Vec<Vec<u8>>,
     audio_prev_pts: Option<u64>,
     audio_last_delta: Option<u32>,
     finalized: bool,
@@ -56,12 +58,15 @@ pub struct Mp4AudioTrack {
     pub codec: AudioCodec,
 }
 
-struct SampleInfo {
+struct SampleMeta {
     pts: u64,
     dts: u64, // Decode time (for B-frames: dts != pts)
-    data: Vec<u8>,
+    size: u32,
     is_keyframe: bool,
     duration: Option<u32>,
+    // Chunk file offset. Always `None` in buffered mode; B03 streaming sets it.
+    #[allow(dead_code)]
+    offset: Option<u64>,
 }
 
 struct SampleTables {
@@ -76,7 +81,7 @@ struct SampleTables {
 
 impl SampleTables {
     fn from_samples(
-        samples: &[SampleInfo],
+        samples: &[SampleMeta],
         chunk_offsets: Vec<u32>,
         samples_per_chunk: u32,
         fallback_duration: Option<u32>,
@@ -92,10 +97,7 @@ impl SampleTables {
             });
             durations.push(duration);
         }
-        let sizes = samples
-            .iter()
-            .map(|sample| sample.data.len() as u32)
-            .collect();
+        let sizes = samples.iter().map(|sample| sample.size).collect();
         let keyframes = samples
             .iter()
             .enumerate()
@@ -431,12 +433,14 @@ impl<Writer: Write> Mp4Writer<Writer> {
         Self {
             writer,
             video_codec,
-            video_samples: Vec::new(),
+            video_meta: Vec::new(),
+            video_payloads: Vec::new(),
             video_prev_pts: None,
             video_last_delta: None,
             video_config: None,
             audio_track: None,
-            audio_samples: Vec::new(),
+            audio_meta: Vec::new(),
+            audio_payloads: Vec::new(),
             audio_prev_pts: None,
             audio_last_delta: None,
             finalized: false,
@@ -445,11 +449,11 @@ impl<Writer: Write> Mp4Writer<Writer> {
     }
 
     pub(crate) fn video_sample_count(&self) -> u64 {
-        self.video_samples.len() as u64
+        self.video_meta.len() as u64
     }
 
     pub(crate) fn audio_sample_count(&self) -> u64 {
-        self.audio_samples.len() as u64
+        self.audio_meta.len() as u64
     }
 
     pub(crate) fn bytes_written(&self) -> u64 {
@@ -461,13 +465,13 @@ impl<Writer: Write> Mp4Writer<Writer> {
     }
 
     pub(crate) fn max_end_pts(&self) -> Option<u64> {
-        fn track_end(samples: &[SampleInfo], last_delta: Option<u32>) -> Option<u64> {
+        fn track_end(samples: &[SampleMeta], last_delta: Option<u32>) -> Option<u64> {
             let last = samples.last()?;
             Some(last.pts + u64::from(last_delta.unwrap_or(0)))
         }
 
-        let video_end = track_end(&self.video_samples, self.video_last_delta);
-        let audio_end = track_end(&self.audio_samples, self.audio_last_delta);
+        let video_end = track_end(&self.video_meta, self.video_last_delta);
+        let audio_end = track_end(&self.audio_meta, self.audio_last_delta);
 
         match (video_end, audio_end) {
             (Some(v), Some(a)) => Some(v.max(a)),
@@ -521,7 +525,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
                 return Err(Mp4WriterError::DurationOverflow);
             }
             let delta = delta as u32;
-            if let Some(last) = self.video_samples.last_mut() {
+            if let Some(last) = self.video_meta.last_mut() {
                 last.duration = Some(delta);
             }
             self.video_last_delta = Some(delta);
@@ -558,13 +562,15 @@ impl<Writer: Write> Mp4Writer<Writer> {
             return Err(Mp4WriterError::DurationOverflow);
         }
 
-        self.video_samples.push(SampleInfo {
+        self.video_meta.push(SampleMeta {
             pts,
             dts,
-            data: converted,
+            size: converted.len() as u32,
             is_keyframe,
             duration: None,
+            offset: None,
         });
+        self.video_payloads.push(converted);
         self.video_prev_pts = Some(dts); // Track DTS for monotonic check
         Ok(())
     }
@@ -587,7 +593,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
                 return Err(Mp4WriterError::DurationOverflow);
             }
             let delta = delta as u32;
-            if let Some(last) = self.audio_samples.last_mut() {
+            if let Some(last) = self.audio_meta.last_mut() {
                 last.duration = Some(delta);
             }
             self.audio_last_delta = Some(delta);
@@ -634,13 +640,15 @@ impl<Writer: Write> Mp4Writer<Writer> {
             return Err(Mp4WriterError::DurationOverflow);
         }
 
-        self.audio_samples.push(SampleInfo {
+        self.audio_meta.push(SampleMeta {
             pts,
             dts: pts, // Audio: dts == pts (no B-frames)
-            data: sample_data,
+            size: sample_data.len() as u32,
             is_keyframe: false,
             duration: None,
+            offset: None,
         });
+        self.audio_payloads.push(sample_data);
         self.audio_prev_pts = Some(pts);
         Ok(())
     }
@@ -661,7 +669,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
             .video_config
             .clone()
             .or_else(|| {
-                if self.video_samples.is_empty() {
+                if self.video_meta.is_empty() {
                     match self.video_codec {
                         Some(VideoCodec::H264) => Some(VideoConfig::Avc(default_avc_config())),
                         _ => None,
@@ -703,11 +711,11 @@ impl<Writer: Write> Mp4Writer<Writer> {
         let audio_present = self.audio_track.is_some();
 
         if !audio_present {
-            let chunk_offset = if !self.video_samples.is_empty() {
+            let chunk_offset = if !self.video_meta.is_empty() {
                 let mut payload_size: u64 = 0;
-                for sample in &self.video_samples {
+                for sample in &self.video_meta {
                     payload_size = payload_size
-                        .checked_add(sample.data.len() as u64)
+                        .checked_add(u64::from(sample.size))
                         .ok_or_else(|| {
                             io::Error::new(io::ErrorKind::InvalidData, "MP4 payload size overflow")
                         })?;
@@ -726,8 +734,8 @@ impl<Writer: Write> Mp4Writer<Writer> {
                     &(mdat_size as u32).to_be_bytes(),
                 )?;
                 Self::write_counted(&mut self.writer, &mut self.bytes_written, b"mdat")?;
-                for sample in &self.video_samples {
-                    Self::write_counted(&mut self.writer, &mut self.bytes_written, &sample.data)?;
+                for payload in &self.video_payloads {
+                    Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
                 }
                 Some(ftyp_len + 8)
             } else {
@@ -735,12 +743,12 @@ impl<Writer: Write> Mp4Writer<Writer> {
             };
 
             let (chunk_offsets, samples_per_chunk) = match chunk_offset {
-                Some(offset) => (vec![offset], self.video_samples.len() as u32),
+                Some(offset) => (vec![offset], self.video_meta.len() as u32),
                 None => (Vec::new(), 0),
             };
 
             let tables = SampleTables::from_samples(
-                &self.video_samples,
+                &self.video_meta,
                 chunk_offsets,
                 samples_per_chunk,
                 self.video_last_delta,
@@ -751,16 +759,16 @@ impl<Writer: Write> Mp4Writer<Writer> {
 
         // Audio present - write interleaved mdat then moov
         let mut total_payload_size: u64 = 0;
-        for sample in &self.video_samples {
+        for sample in &self.video_meta {
             total_payload_size = total_payload_size
-                .checked_add(sample.data.len() as u64)
+                .checked_add(u64::from(sample.size))
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "MP4 payload size overflow")
                 })?;
         }
-        for sample in &self.audio_samples {
+        for sample in &self.audio_meta {
             total_payload_size = total_payload_size
-                .checked_add(sample.data.len() as u64)
+                .checked_add(u64::from(sample.size))
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "MP4 payload size overflow")
                 })?;
@@ -782,37 +790,37 @@ impl<Writer: Write> Mp4Writer<Writer> {
 
         // Write interleaved samples and collect chunk offsets
         let schedule = self.compute_interleave_schedule();
-        let mut video_chunk_offsets = Vec::with_capacity(self.video_samples.len());
-        let mut audio_chunk_offsets = Vec::with_capacity(self.audio_samples.len());
+        let mut video_chunk_offsets = Vec::with_capacity(self.video_meta.len());
+        let mut audio_chunk_offsets = Vec::with_capacity(self.audio_meta.len());
         let mut cursor = ftyp_len + 8; // After ftyp + mdat header
 
         for (_, kind, idx) in schedule {
             match kind {
                 TrackKind::Video => {
                     video_chunk_offsets.push(cursor);
-                    let sample = &self.video_samples[idx];
-                    let sample_len = sample.data.len() as u32;
-                    Self::write_counted(&mut self.writer, &mut self.bytes_written, &sample.data)?;
+                    let payload = &self.video_payloads[idx];
+                    let sample_len = payload.len() as u32;
+                    Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
                     cursor += sample_len;
                 }
                 TrackKind::Audio => {
                     audio_chunk_offsets.push(cursor);
-                    let sample = &self.audio_samples[idx];
-                    let sample_len = sample.data.len() as u32;
-                    Self::write_counted(&mut self.writer, &mut self.bytes_written, &sample.data)?;
+                    let payload = &self.audio_payloads[idx];
+                    let sample_len = payload.len() as u32;
+                    Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
                     cursor += sample_len;
                 }
             }
         }
 
         let video_tables = SampleTables::from_samples(
-            &self.video_samples,
+            &self.video_meta,
             video_chunk_offsets,
             1,
             self.video_last_delta,
         );
         let audio_tables = SampleTables::from_samples(
-            &self.audio_samples,
+            &self.audio_meta,
             audio_chunk_offsets,
             1,
             self.audio_last_delta,
@@ -843,16 +851,16 @@ impl<Writer: Write> Mp4Writer<Writer> {
 
         // Calculate total mdat payload size
         let mut mdat_payload_size: u64 = 0;
-        for sample in &self.video_samples {
+        for sample in &self.video_meta {
             mdat_payload_size = mdat_payload_size
-                .checked_add(sample.data.len() as u64)
+                .checked_add(u64::from(sample.size))
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "MP4 payload size overflow")
                 })?;
         }
-        for sample in &self.audio_samples {
+        for sample in &self.audio_meta {
             mdat_payload_size = mdat_payload_size
-                .checked_add(sample.data.len() as u64)
+                .checked_add(u64::from(sample.size))
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "MP4 payload size overflow")
                 })?;
@@ -875,8 +883,8 @@ impl<Writer: Write> Mp4Writer<Writer> {
             let schedule = self.compute_interleave_schedule();
 
             // Placeholder offsets - will be recalculated after we know moov size
-            let mut video_offsets = Vec::with_capacity(self.video_samples.len());
-            let mut audio_offsets = Vec::with_capacity(self.audio_samples.len());
+            let mut video_offsets = Vec::with_capacity(self.video_meta.len());
+            let mut audio_offsets = Vec::with_capacity(self.audio_meta.len());
             let mut cursor = 0u32;
             for (_, kind, _) in &schedule {
                 match kind {
@@ -892,13 +900,13 @@ impl<Writer: Write> Mp4Writer<Writer> {
             }
 
             let video_tables = SampleTables::from_samples(
-                &self.video_samples,
+                &self.video_meta,
                 video_offsets,
                 1,
                 self.video_last_delta,
             );
             let audio_tables = SampleTables::from_samples(
-                &self.audio_samples,
+                &self.audio_meta,
                 audio_offsets,
                 1,
                 self.audio_last_delta,
@@ -906,18 +914,18 @@ impl<Writer: Write> Mp4Writer<Writer> {
             (video_tables, Some(audio_tables))
         } else {
             // Video-only: all samples in one chunk
-            let chunk_offsets = if self.video_samples.is_empty() {
+            let chunk_offsets = if self.video_meta.is_empty() {
                 Vec::new()
             } else {
                 vec![0u32] // Single placeholder chunk offset (will be replaced with real value)
             };
-            let samples_per_chunk = if self.video_samples.is_empty() {
+            let samples_per_chunk = if self.video_meta.is_empty() {
                 0
             } else {
-                self.video_samples.len() as u32
+                self.video_meta.len() as u32
             };
             let video_tables = SampleTables::from_samples(
-                &self.video_samples,
+                &self.video_meta,
                 chunk_offsets,
                 samples_per_chunk,
                 self.video_last_delta,
@@ -952,8 +960,8 @@ impl<Writer: Write> Mp4Writer<Writer> {
         let (final_video_tables, final_audio_tables) = if audio_present {
             let schedule = self.compute_interleave_schedule();
 
-            let mut video_offsets: Vec<u32> = Vec::with_capacity(self.video_samples.len());
-            let mut audio_offsets: Vec<u32> = Vec::with_capacity(self.audio_samples.len());
+            let mut video_offsets: Vec<u32> = Vec::with_capacity(self.video_meta.len());
+            let mut audio_offsets: Vec<u32> = Vec::with_capacity(self.audio_meta.len());
             let mut cursor = mdat_data_start;
 
             for (_, kind, idx) in &schedule {
@@ -966,7 +974,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
                             ));
                         }
                         video_offsets.push(cursor as u32);
-                        cursor += self.video_samples[*idx].data.len() as u64;
+                        cursor += u64::from(self.video_meta[*idx].size);
                     }
                     TrackKind::Audio => {
                         if cursor > u32::MAX as u64 {
@@ -976,19 +984,19 @@ impl<Writer: Write> Mp4Writer<Writer> {
                             ));
                         }
                         audio_offsets.push(cursor as u32);
-                        cursor += self.audio_samples[*idx].data.len() as u64;
+                        cursor += u64::from(self.audio_meta[*idx].size);
                     }
                 }
             }
 
             let video_tables = SampleTables::from_samples(
-                &self.video_samples,
+                &self.video_meta,
                 video_offsets,
                 1,
                 self.video_last_delta,
             );
             let audio_tables = SampleTables::from_samples(
-                &self.audio_samples,
+                &self.audio_meta,
                 audio_offsets,
                 1,
                 self.audio_last_delta,
@@ -996,7 +1004,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
             (video_tables, Some(audio_tables))
         } else {
             // Video only - all samples in one chunk
-            let chunk_offsets = if self.video_samples.is_empty() {
+            let chunk_offsets = if self.video_meta.is_empty() {
                 Vec::new()
             } else {
                 if mdat_data_start > u32::MAX as u64 {
@@ -1007,13 +1015,13 @@ impl<Writer: Write> Mp4Writer<Writer> {
                 }
                 vec![mdat_data_start as u32]
             };
-            let samples_per_chunk = if self.video_samples.is_empty() {
+            let samples_per_chunk = if self.video_meta.is_empty() {
                 0
             } else {
-                self.video_samples.len() as u32
+                self.video_meta.len() as u32
             };
             let video_tables = SampleTables::from_samples(
-                &self.video_samples,
+                &self.video_meta,
                 chunk_offsets,
                 samples_per_chunk,
                 self.video_last_delta,
@@ -1053,21 +1061,21 @@ impl<Writer: Write> Mp4Writer<Writer> {
                         Self::write_counted(
                             &mut self.writer,
                             &mut self.bytes_written,
-                            &self.video_samples[idx].data,
+                            &self.video_payloads[idx],
                         )?;
                     }
                     TrackKind::Audio => {
                         Self::write_counted(
                             &mut self.writer,
                             &mut self.bytes_written,
-                            &self.audio_samples[idx].data,
+                            &self.audio_payloads[idx],
                         )?;
                     }
                 }
             }
         } else {
-            for sample in &self.video_samples {
-                Self::write_counted(&mut self.writer, &mut self.bytes_written, &sample.data)?;
+            for payload in &self.video_payloads {
+                Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
             }
         }
 
@@ -1103,9 +1111,9 @@ impl<Writer: Write> Mp4Writer<Writer> {
 
     fn audio_mdat_payload_size(&self) -> io::Result<u64> {
         let mut payload_size: u64 = 0;
-        for sample in &self.audio_samples {
+        for sample in &self.audio_meta {
             payload_size = payload_size
-                .checked_add(sample.data.len() as u64)
+                .checked_add(u64::from(sample.size))
                 .ok_or_else(|| {
                     io::Error::new(io::ErrorKind::InvalidData, "MP4 payload size overflow")
                 })?;
@@ -1118,7 +1126,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
         let ftyp_len = ftyp_box.len() as u32;
         Self::write_counted(&mut self.writer, &mut self.bytes_written, &ftyp_box)?;
 
-        let chunk_offset = if !self.audio_samples.is_empty() {
+        let chunk_offset = if !self.audio_meta.is_empty() {
             let payload_size = self.audio_mdat_payload_size()?;
             let mdat_size = 8u64 + payload_size;
             if mdat_size > u32::MAX as u64 {
@@ -1133,8 +1141,8 @@ impl<Writer: Write> Mp4Writer<Writer> {
                 &(mdat_size as u32).to_be_bytes(),
             )?;
             Self::write_counted(&mut self.writer, &mut self.bytes_written, b"mdat")?;
-            for sample in &self.audio_samples {
-                Self::write_counted(&mut self.writer, &mut self.bytes_written, &sample.data)?;
+            for payload in &self.audio_payloads {
+                Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
             }
             Some(ftyp_len + 8)
         } else {
@@ -1142,12 +1150,12 @@ impl<Writer: Write> Mp4Writer<Writer> {
         };
 
         let (chunk_offsets, samples_per_chunk) = match chunk_offset {
-            Some(offset) => (vec![offset], self.audio_samples.len() as u32),
+            Some(offset) => (vec![offset], self.audio_meta.len() as u32),
             None => (Vec::new(), 0),
         };
 
         let tables = SampleTables::from_samples(
-            &self.audio_samples,
+            &self.audio_meta,
             chunk_offsets,
             samples_per_chunk,
             self.audio_last_delta,
@@ -1180,13 +1188,13 @@ impl<Writer: Write> Mp4Writer<Writer> {
             .expect("audio track checked in finalize_audio_only");
 
         // Build moov with a placeholder chunk offset to measure its size.
-        let (placeholder_offsets, samples_per_chunk) = if self.audio_samples.is_empty() {
+        let (placeholder_offsets, samples_per_chunk) = if self.audio_meta.is_empty() {
             (Vec::new(), 0)
         } else {
-            (vec![0u32], self.audio_samples.len() as u32)
+            (vec![0u32], self.audio_meta.len() as u32)
         };
         let placeholder_tables = SampleTables::from_samples(
-            &self.audio_samples,
+            &self.audio_meta,
             placeholder_offsets,
             samples_per_chunk,
             self.audio_last_delta,
@@ -1197,7 +1205,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
 
         let mdat_data_start = ftyp_len + moov_len + mdat_header_size;
 
-        let chunk_offsets = if self.audio_samples.is_empty() {
+        let chunk_offsets = if self.audio_meta.is_empty() {
             Vec::new()
         } else {
             if mdat_data_start > u32::MAX as u64 {
@@ -1209,7 +1217,7 @@ impl<Writer: Write> Mp4Writer<Writer> {
             vec![mdat_data_start as u32]
         };
         let final_tables = SampleTables::from_samples(
-            &self.audio_samples,
+            &self.audio_meta,
             chunk_offsets,
             samples_per_chunk,
             self.audio_last_delta,
@@ -1225,18 +1233,18 @@ impl<Writer: Write> Mp4Writer<Writer> {
             &(mdat_total_size as u32).to_be_bytes(),
         )?;
         Self::write_counted(&mut self.writer, &mut self.bytes_written, b"mdat")?;
-        for sample in &self.audio_samples {
-            Self::write_counted(&mut self.writer, &mut self.bytes_written, &sample.data)?;
+        for payload in &self.audio_payloads {
+            Self::write_counted(&mut self.writer, &mut self.bytes_written, payload)?;
         }
         Ok(())
     }
 
     fn compute_interleave_schedule(&self) -> Vec<(u64, TrackKind, usize)> {
         let mut schedule: Vec<(u64, TrackKind, usize)> = Vec::new();
-        for (idx, sample) in self.video_samples.iter().enumerate() {
+        for (idx, sample) in self.video_meta.iter().enumerate() {
             schedule.push((sample.pts, TrackKind::Video, idx));
         }
-        for (idx, sample) in self.audio_samples.iter().enumerate() {
+        for (idx, sample) in self.audio_meta.iter().enumerate() {
             schedule.push((sample.pts, TrackKind::Audio, idx));
         }
         schedule.sort_by_key(|(pts, kind, idx)| {
@@ -2902,7 +2910,7 @@ mod tests {
         writer
             .write_video_sample_with_dts(3000, 3000, &h264_keyframe(), false)
             .unwrap();
-        assert_eq!(writer.video_samples[0].duration, Some(3000));
+        assert_eq!(writer.video_meta[0].duration, Some(3000));
     }
 
     #[test]
